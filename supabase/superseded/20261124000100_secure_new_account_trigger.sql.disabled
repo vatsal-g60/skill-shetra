@@ -1,0 +1,73 @@
+-- SUPERSEDED LOCAL DRAFT: DO NOT APPLY. See ../campus-signup-plan.md.
+-- The approved product now uses college-domain OTP signup, not invitations.
+-- Platform staff can provision a college administrator by inserting an approval
+-- with account_role = 'college_admin' before inviting the address via Auth.
+create table private.account_approvals (
+  email text primary key check (email = lower(trim(email))),
+  full_name text not null check (length(trim(full_name)) between 1 and 120),
+  college_id uuid not null references public.colleges(id),
+  account_role text not null default 'student' check (account_role in ('student','college_admin')),
+  approved_by uuid references public.users(id) on delete set null,
+  approved_at timestamptz not null default now(),
+  claimed_by uuid unique references auth.users(id) on delete cascade
+);
+alter table private.account_approvals enable row level security;
+revoke all on private.account_approvals from public, anon, authenticated;
+
+create function public.prepare_student_invitation(p_actor uuid, p_email text, p_name text)
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+  campus public.colleges%rowtype;
+  address text := lower(trim(p_email));
+begin
+  select c.* into strict campus from public.users u join public.colleges c on c.id=u.college_id
+    where u.id=p_actor and u.role='college_admin' and u.is_verified and c.is_active;
+  if address is null or address !~ '^[^@[:space:]]+@[^@[:space:]]+$'
+     or split_part(address,'@',2) is distinct from lower(campus.email_domain) then
+    raise exception 'Use the registered college email domain.';
+  end if;
+  if exists(select 1 from auth.users where lower(email)=address) then
+    raise exception 'Account already exists.';
+  end if;
+  insert into private.account_approvals as a(email,full_name,college_id,approved_by)
+    values(address,trim(p_name),campus.id,p_actor)
+    on conflict(email) do update set full_name=excluded.full_name,
+      approved_at=now(), approved_by=p_actor
+    where a.college_id=campus.id and a.account_role='student' and a.claimed_by is null;
+  if not found then raise exception 'Invitation unavailable.'; end if;
+end;
+$$;
+revoke all on function public.prepare_student_invitation(uuid,text,text) from public,anon,authenticated;
+grant execute on function public.prepare_student_invitation(uuid,text,text) to service_role;
+
+create or replace function public.handle_new_auth_user()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare
+  approval private.account_approvals%rowtype;
+  campus_name text;
+begin
+  update private.account_approvals set claimed_by=new.id
+    where email=lower(new.email) and claimed_by is null and approved_at > now()-interval '24 hours'
+    returning * into strict approval;
+  select name into strict campus_name from public.colleges where id=approval.college_id and is_active;
+  insert into public.users(id,email,full_name,college_id,college,role,is_verified,points)
+    values(new.id,new.email,approval.full_name,approval.college_id,campus_name,approval.account_role,true,0);
+  insert into public.wallets(user_id,available_tokens,escrow_tokens) values(new.id,0,0);
+  return new;
+end;
+$$;
+revoke all on function public.handle_new_auth_user() from public,anon,authenticated;
+
+create function public.list_student_invitations()
+returns table(email text, full_name text, status text)
+language sql stable security definer set search_path = '' as $$
+  select a.email,a.full_name,case when coalesce(au.encrypted_password,'') <> '' then 'Activated'
+    when a.claimed_by is not null then 'Awaiting password'
+    else 'Invitation incomplete' end
+  from private.account_approvals a join public.users admin on admin.college_id=a.college_id
+  left join auth.users au on au.id=a.claimed_by
+  where admin.id=auth.uid() and admin.role='college_admin' and admin.is_verified and a.account_role='student'
+  order by a.approved_at desc;
+$$;
+revoke all on function public.list_student_invitations() from public,anon;
+grant execute on function public.list_student_invitations() to authenticated;
